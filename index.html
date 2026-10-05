@@ -420,33 +420,19 @@ function financeHTML(){
   const ops=DATA.finOps.filter(op=>(op.operation_date||op.date||'').slice(0,10)>=start);
   if(!ops.length)return`<div class="card"><div class="card-hdr"><span class="card-title">💰 Финансы · ${pLabel()}</span></div><div style="padding:20px;text-align:center;color:var(--ink3)">Нет финансовых данных за период</div></div>`;
 
-  const LOGI=['MarketplaceServiceItemFulfillment','MarketplaceServiceItemDeliveryKGT',
-    'MarketplaceServiceItemDirectFlowTrans','MarketplaceServiceItemDropoffFF',
-    'MarketplaceServiceItemDropoffPVZ','MarketplaceServiceItemDropoffSC',
-    'MarketplaceServiceItemReturnFlowTrans','MarketplaceServiceItemReturnFlowLogistic',
-    'MarketplaceServiceItemStorageFee','MarketplaceServiceItemBuyBackReturn',
-    'MarketplaceServiceItemExpressDelivery','MarketplaceServiceItemDeliveryKGTToCustomer'];
-  const ACQ=['MarketplaceRedistributionOfAcquiringOperation'];
-
-  let gmvSales=0,gmvRet=0,comm=0,logi=0,acq=0,other=0;
+  // данные уже разложены по корзинам в finFlatten()
+  let gmvSales=0,gmvRet=0,comm=0,logi=0,acq=0,other=0,payTrue=0;
   for(const op of ops){
-    const acc=op.accruals_for_sale||0;
-    if(acc>0)gmvSales+=acc;else gmvRet+=acc;
-    comm+=op.sale_commission||0;
-    for(const s of(op.services||[])){
-      const p=s.price||0;
-      if(ACQ.includes(s.name))acq+=p;
-      else if(LOGI.includes(s.name))logi+=p;
-      else other+=p;
-    }
+    gmvSales+=op.gmv||0;gmvRet+=op.ret||0;comm+=op.comm||0;
+    logi+=op.logi||0;acq+=op.acq||0;other+=op.other||0;payTrue+=op.amount||0;
   }
-
-  const gmv=gmvSales;  // gross revenue from sales (positive)
-  const retAbs=Math.abs(gmvRet);
-  const commAbs=Math.abs(comm);
-  const logiAbs=Math.abs(logi);
-  const acqAbs=Math.abs(acq);
-  const otherAbs=Math.abs(other);
+  // положительное «прочее» (компенсации, бонусы) считаем доходом
+  const gmv=gmvSales+(other>0?other:0);
+  const retAbs=-gmvRet;
+  const commAbs=-comm;
+  const logiAbs=-logi;
+  const acqAbs=-acq;
+  const otherAbs=other<0?-other:0;
   const totalDeduct=commAbs+logiAbs+acqAbs+retAbs+otherAbs;
   const payout=gmv-totalDeduct;
   const effComm=gmv>0?totalDeduct/gmv*100:0;
@@ -509,28 +495,95 @@ function financeHTML(){
   </div>`;
 }
 
+// ── Finance: новый API Ozon /v1/finance/accrual/* ──
+// /v3/finance/transaction/list отключён Ozon в сентябре 2026.
+const FIN_NUM=v=>{if(v==null)return 0;if(typeof v==='number')return v;if(typeof v==='string')return parseFloat(v)||0;
+  if(typeof v==='object'){if('amount' in v)return FIN_NUM(v.amount);if('value' in v)return FIN_NUM(v.value);}return 0;};
+let FIN_TYPES=null;
+async function finTypes(){
+  if(FIN_TYPES)return FIN_TYPES;
+  FIN_TYPES={};
+  try{
+    const d=await ozPost('/v1/finance/accrual/types',{});
+    (function walk(n){
+      if(Array.isArray(n)){n.forEach(walk);return;}
+      if(n&&typeof n==='object'){
+        const id=n.type_id??n.id, nm=n.name??n.title??n.description;
+        if(id!=null&&typeof nm==='string')FIN_TYPES[id]=nm;
+        Object.values(n).forEach(walk);
+      }
+    })(d);
+    window.__finTypes=FIN_TYPES;
+  }catch(e){console.warn('accrual/types:',e);}
+  return FIN_TYPES;
+}
+// собирает все узлы {type_id, accrued} на любой глубине (форма ответа у Ozon «плавает»)
+function finWalkFees(n,out,path){
+  if(Array.isArray(n)){n.forEach(x=>finWalkFees(x,out,path));return;}
+  if(!n||typeof n!=='object')return;
+  if('type_id' in n&&n.accrued!=null){out.push({type_id:n.type_id,amt:FIN_NUM(n.accrued),path});return;}
+  for(const k in n){
+    if(k==='seller_price'||k==='total_amount')continue;
+    const v=n[k];
+    if(k==='commission'&&v&&!JSON.stringify(v).includes('type_id')){
+      const x=FIN_NUM(v);if(x)out.push({type_id:null,amt:x,path:path+'/commission'});continue;
+    }
+    finWalkFees(v,out,path+'/'+k);
+  }
+}
+function finBucket(s){
+  s=s.toLowerCase();
+  if(/эквайр|при[её]м платеж|acquiring/.test(s))return'acq';
+  if(/комисс|вознагражд|commission/.test(s))return'comm';
+  if(/логист|достав|миля|магистрал|обработк|сборк|хранен|размещ|фулфил|кросс|delivery|logistic|dropoff|fulfil/.test(s))return'logi';
+  if(/возврат|невыкуп|return/.test(s))return'ret';
+  return'other';
+}
+function finFlatten(a,types,day){
+  const o={operation_date:String(a.date||day).slice(0,10),amount:FIN_NUM(a.total_amount),
+    gmv:0,comm:0,logi:0,acq:0,ret:0,other:0,cat:a.accrued_category,posting_number:a.unit_number};
+  for(const p of((a.posting&&a.posting.products)||[]))o.gmv+=FIN_NUM(p.seller_price);
+  if(o.gmv<0){o.ret+=o.gmv;o.gmv=0;}
+  const fees=[];finWalkFees(a,fees,'');
+  let sum=0;
+  for(const f of fees){o[finBucket((types[f.type_id]||'')+' '+f.path)]+=f.amt;sum+=f.amt;}
+  // total_amount — источник истины: расхождение уходит в выручку или «прочее»
+  const resid=o.amount-(o.gmv+o.ret)-sum;
+  if(Math.abs(resid)>0.005){if(o.gmv===0&&resid>0&&o.cat==='POSTING')o.gmv+=resid;else o.other+=resid;}
+  return o;
+}
+
 async function doLoadFinance(){
   const sec=document.getElementById('finSec');
-  if(sec)sec.innerHTML='<div class="card"><div style="padding:24px;text-align:center"><span class="sp" style="display:inline-block;animation:spin .8s linear infinite">↻</span> Загружаю финансовые данные Ozon…</div></div>';
+  const prog=(i,n)=>{const el=document.getElementById('finSec');if(el)el.innerHTML=`<div class="card"><div style="padding:24px;text-align:center"><span class="sp" style="display:inline-block;animation:spin .8s linear infinite">↻</span> Загружаю финансы Ozon… день ${i} из ${n}</div></div>`;};
   try{
-    const from=DATA.loadedFrom||pStart(),t=td();
-    let finOps=[],pg=1;
-    for(let p=0;p<25;p++){
-      const d=await ozPost('/v3/finance/transaction/list',{
-        filter:{date:{from:from+'T00:00:00.000Z',to:t+'T23:59:59.000Z'},transaction_type:'all'},
-        page:pg,page_size:1000
-      });
-      const ops=(d.result&&d.result.operations)||[];
-      finOps=finOps.concat(ops);
-      const pages=(d.result&&d.result.page_count)||1;
-      if(pg>=pages||!ops.length)break;
-      pg++;
+    const types=await finTypes();
+    // новый метод отдаёт строго один день → обходим последние 31 день
+    const to=td(), start=new Date(Date.now()-30*864e5).toISOString().slice(0,10);
+    const days=[];
+    for(let d=new Date(start+'T00:00:00Z');d.toISOString().slice(0,10)<=to;d.setUTCDate(d.getUTCDate()+1))
+      days.push(d.toISOString().slice(0,10));
+    const finOps=[];
+    for(let i=0;i<days.length;i++){
+      prog(i+1,days.length);
+      let last='';
+      for(let p=0;p<50;p++){
+        const body={date:days[i]};if(last)body.last_id=last;
+        const d=await ozPost('/v1/finance/accrual/by-day',body);
+        const r=d.result||d;
+        const rows=r.accruals||r.operations||[];
+        if(rows.length&&!window.__finSample){window.__finSample=rows[0];console.log('Пример начисления Ozon:',rows[0]);}
+        for(const a of rows)finOps.push(finFlatten(a,types,days[i]));
+        last=r.last_id||'';
+        if(!last||!rows.length)break;
+      }
     }
     DATA.finOps=finOps;
-    if(sec)sec.innerHTML=financeHTML();
+    const el=document.getElementById('finSec');if(el)el.innerHTML=financeHTML();
   }catch(e){
     DATA.finOps=null;
-    if(sec)sec.innerHTML=`<div class="card"><div style="padding:18px;color:var(--red)"><b>Ошибка загрузки финансов:</b> ${e.message}<br><small>Проверьте API-ключи в ⚙ Настройках</small></div></div>`;
+    const el=document.getElementById('finSec');
+    if(el)el.innerHTML=`<div class="card"><div style="padding:18px;color:var(--red)"><b>Ошибка загрузки финансов:</b> ${e.message}<br><small>Проверьте API-ключи в ⚙ Настройках</small></div></div>`;
   }
 }
 
