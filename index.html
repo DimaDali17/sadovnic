@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Оперативный дашборд за 30 дней — Счастливый садовник</title>
 <!-- Inter via system stack, no external request needed -->
-<link id="fav" rel="icon" type="image/png" href="">
 <style>
 :root{
   --g:#1E6B3F;--gl:#2E9959;--gp:#E2F5EB;--gbg:#EEF7F2;
@@ -616,7 +615,6 @@ setInterval(()=>{if(DATA)doReload();},5*60*1000);
 
 window.onload=()=>{
   try{const s=JSON.parse(localStorage.getItem('sg_oz')||'{}');if(s.oid)CFG.oid=s.oid;if(s.okey)CFG.okey=s.okey;CFG.proxy=PROXY;}catch(e){}
-  const fav=document.getElementById('fav');if(fav)fav.href=getLogo();
   if(CFG.oid&&CFG.okey){document.getElementById('setup').classList.remove('show');doReload();}
 };
 
